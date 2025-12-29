@@ -29,5 +29,6 @@ echo "$ENV_FILE_CONTENT" > /tmp/.env
 docker run -u nobody:nogroup --rm \
   -v /tmp/key.json:/tmp/keys/key.json:ro \
   -v /tmp/.env:/home/runner/.env:ro \
+  -v `pwd`/output:/output \
   $DOCKER_IMAGE \
   /home/runner/run.sh --jitconfig "$JIT_CONFIG"

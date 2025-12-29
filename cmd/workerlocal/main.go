@@ -7,19 +7,24 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 
 	rclient "github.com/bazelbuild/remote-apis-sdks/go/pkg/client"
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/command"
-	"github.com/bazelbuild/remote-apis-sdks/go/pkg/digest"
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/filemetadata"
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/outerr"
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/rexec"
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/uploadinfo"
+
+	"github.com/bentekkie/rberunner/pkg/outputs"
 )
+
+const dotRunnerContent = `{"workFolder": "/b/f/w/_work"}`
 
 func main() {
 	flag.Parse()
@@ -69,9 +74,17 @@ func local(args []string) (int, error) {
 				return 1, err
 			}
 			fmt.Printf("Read input blob with len %d\n", len(data))
-			outBlob, err := runRemote(context.Background(), data)
+			ctx, cancel := context.WithCancel(context.Background())
+			go func() {
+				fmt.Printf("Keep listening for cancel\n")
+				buf := make([]byte, 4)
+				inFd.Read(buf)
+				fmt.Printf("Cancel received\n")
+				cancel()
+			}()
+			outBlob, exitCode, err := runRemote(ctx, data)
 			if err != nil {
-				return 1, err
+				return exitCode, err
 			}
 			if len(outBlob) > 0 {
 				fmt.Printf("Got output blob with len %d\n", len(outBlob))
@@ -81,7 +94,7 @@ func local(args []string) (int, error) {
 				}
 				fmt.Printf("Wrote output blob\n")
 			}
-			return 0, nil
+			return exitCode, nil
 		default:
 			return 0, nil
 		}
@@ -130,18 +143,20 @@ func remote() (int, error) {
 	inPipeR.Close()
 	outPipeW.Close()
 	if err := cmd.Wait(); err != nil {
+		if cmd.ProcessState.ExitCode() >= 100 && cmd.ProcessState.ExitCode() <= 105 {
+			return cmd.ProcessState.ExitCode(), nil
+		}
 		return cmd.ProcessState.ExitCode(), err
 	}
 	return cmd.ProcessState.ExitCode(), nil
 }
-
 
 func readEnvFile() error {
 	envFileBlob, err := os.ReadFile("/home/runner/.env")
 	if err != nil {
 		return err
 	}
-	for _, line := range strings.Split(string(envFileBlob), "\n") {
+	for line := range strings.SplitSeq(string(envFileBlob), "\n") {
 		parts := strings.SplitN(line, "=", 2)
 		if len(parts) == 2 {
 			os.Setenv(parts[0], parts[1])
@@ -150,9 +165,9 @@ func readEnvFile() error {
 	return nil
 }
 
-func runRemote(ctx context.Context, inputBlob []byte) ([]byte, error) {
+func runRemote(ctx context.Context, inputBlob []byte) ([]byte, int, error) {
 	if err := readEnvFile(); err != nil {
-		return nil, err
+		return nil, 1, err
 	}
 	instanceName := os.Getenv("RBE_INSTANCE")
 	service := os.Getenv("RBE_SERVICE")
@@ -162,7 +177,7 @@ func runRemote(ctx context.Context, inputBlob []byte) ([]byte, error) {
 		UseApplicationDefault: true,
 	})
 	if err != nil {
-		return nil, err
+		return nil, 1, err
 	}
 	fmt.Printf("Created RBE Client\n")
 	client := rexec.Client{
@@ -173,28 +188,11 @@ func runRemote(ctx context.Context, inputBlob []byte) ([]byte, error) {
 	var ues []*uploadinfo.Entry
 	var vis []*command.VirtualInput
 
-	cfgFilePath := "/home/runner/.runner"
-	cfgDg, err := digest.NewFromFile(cfgFilePath)
-	if err != nil {
-		return nil, err
-	}
-	cfgUe := uploadinfo.EntryFromFile(cfgDg, cfgFilePath)
+	cfgUe := uploadinfo.EntryFromBlob([]byte(dotRunnerContent))
 	ues = append(ues, cfgUe)
 	vis = append(vis, &command.VirtualInput{
 		Path:   ".runner",
-		Digest: cfgDg.String(),
-	})
-
-	credFilePath := "/home/runner/.credentials"
-	credDg, err := digest.NewFromFile(credFilePath)
-	if err != nil {
-		return nil, err
-	}
-	credUe := uploadinfo.EntryFromFile(credDg, credFilePath)
-	ues = append(ues, credUe)
-	vis = append(vis, &command.VirtualInput{
-		Path:   ".credentials",
-		Digest: credDg.String(),
+		Digest: cfgUe.Digest.String(),
 	})
 
 	inputUe := uploadinfo.EntryFromBlob(inputBlob)
@@ -205,15 +203,20 @@ func runRemote(ctx context.Context, inputBlob []byte) ([]byte, error) {
 	})
 	fmt.Printf("input digest is %s\n", inputUe.Digest.String())
 
-	er, err := os.MkdirTemp("", "rberunner")
+	er, err := os.MkdirTemp("/output", "rberunner")
 	if err != nil {
-		return nil, err
+		return nil, 1, err
 	}
-	defer os.RemoveAll(er)
+
+	outputs, err := outputs.Find(inputBlob)
+	if err != nil {
+		return nil, 1, err
+	}
+	fmt.Printf("outputs are %v\n", outputs)
+
 	cmd := &command.Command{
 		Args: []string{
 			"bash", "-c", "mv .runner /home/runner/.runner && " +
-				"mv .credentials /home/runner/.credentials && " +
 				"/home/runner/bin/Runner.Worker",
 		},
 		InputSpec: &command.InputSpec{
@@ -222,12 +225,12 @@ func runRemote(ctx context.Context, inputBlob []byte) ([]byte, error) {
 				"RBE_WORKER": "1",
 			},
 		},
-		ExecRoot: er,
+		ExecRoot:    er,
 		OutputFiles: []string{
 			// "output.bin",
 		},
 		OutputDirs: []string{
-			"action_outputs",
+			"actions_outputs",
 		},
 		Platform: map[string]string{
 			"dockerNetwork":   "standard",
@@ -238,35 +241,50 @@ func runRemote(ctx context.Context, inputBlob []byte) ([]byte, error) {
 	opt := &command.ExecutionOptions{
 		StreamOutErr:    true,
 		AcceptCached:    false,
-		DownloadOutputs: false,
+		DownloadOutputs: true,
 	}
 	oe := outerr.NewStreamOutErr(os.Stdout, os.Stdout)
 
 	if _, _, err := client.GrpcClient.UploadIfMissing(ctx, ues...); err != nil {
-		return nil, err
+		return nil, 1, err
 	}
 
 	ec, err := client.NewContext(ctx, cmd, opt, oe)
 	if err != nil {
-		return nil, err
+		return nil, 1, err
 	}
 	ec.ExecuteRemotely()
-	if !ec.Result.IsOk() {
-		return nil, fmt.Errorf("remote execution failed: %v", ec.Result.Err)
+	if !ec.Result.IsOk() && (ec.Result.ExitCode < 100 || ec.Result.ExitCode > 105) {
+		return nil, ec.Result.ExitCode, fmt.Errorf("remote execution failed with exit code %d: %w", ec.Result.ExitCode, ec.Result.Err)
 	}
 	outFiles, err := ec.GetOutputFileDigests(false)
 	if err != nil {
-		return nil, err
+		return nil, 1, err
+	}
+	for _, k := range slices.Sorted(maps.Keys(outFiles)) {
+		if !startsWithAny(k, outputs) {
+			continue
+		}
+		fmt.Printf("Output file: %s, digest: %v\n", k, outFiles[k].String())
 	}
 	outputBinDg, ok := outFiles["output.bin"]
-	if !ok {
-		return nil, fmt.Errorf("output.bin not found")
+	if ok {
+		outputBinBlob, _, err := rc.ReadBlob(ctx, outputBinDg)
+		if err != nil {
+			return nil, 1, err
+		}
+		return outputBinBlob, ec.Result.ExitCode, nil
 	}
-	outputBinBlob, _, err := rc.ReadBlob(ctx, outputBinDg)
-	if err != nil {
-		return nil, err
+	return nil, ec.Result.ExitCode, nil
+}
+
+func startsWithAny(s string, prefixes []string) bool {
+	for _, prefix := range prefixes {
+		if strings.HasPrefix(s, prefix) {
+			return true
+		}
 	}
-	return outputBinBlob, nil
+	return false
 }
 
 func readString(inFd *os.File) ([]byte, error) {
@@ -284,6 +302,8 @@ func readString(inFd *os.File) ([]byte, error) {
 	if n != int(length) {
 		return nil, fmt.Errorf("expected %d bytes, got %d", length, n)
 	}
+	fmt.Printf("begining of blob is %v\n", buf[:10])
+	fmt.Printf("end of blob is %v\n", buf[len(buf)-10:])
 	fmt.Printf("blob is %s\n", string(buf))
 	return buf, nil
 }

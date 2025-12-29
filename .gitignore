@@ -1,1 +1,4 @@
 .env
+output
+pkg/outputs/outputs_test.go
+pkg/outputs/job.json
